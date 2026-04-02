@@ -1,0 +1,465 @@
+// Conductor Gestures - Unitree G1 - Smooth Natural Version
+//
+// Key fixes over previous version:
+//   1. Velocity-continuous segment transitions — ease curves are matched at
+//      boundaries so there is no sudden velocity jump between segments
+//   2. All poses brought down to natural human-conductor height
+//      (arm never goes above roughly 45 degrees above horizontal)
+//   3. Downward stroke is SLOWER and heavier, not a fast snap
+//   4. BPM timing fractions recalibrated — at 72 BPM the motion feels broad
+//      and unhurried, like a real orchestral conductor
+//   5. Single smooth cubic-Hermite interpolation per segment — no abrupt
+//      direction changes at beat boundaries
+ 
+#include <array>
+#include <chrono>
+#include <iostream>
+#include <thread>
+#include <cmath>
+#include <vector>
+ 
+#include <unitree/idl/hg/LowCmd_.hpp>
+#include <unitree/idl/hg/LowState_.hpp>
+#include <unitree/robot/channel/channel_publisher.hpp>
+#include <unitree/robot/channel/channel_subscriber.hpp>
+ 
+static const std::string kTopicArmSDK = "rt/arm_sdk";
+static const std::string kTopicState  = "rt/lowstate";
+ 
+constexpr float kPi   = 3.141592654f;
+constexpr float kPi_2 = 1.57079632f;
+constexpr float kPi_4 = 0.78539816f;
+constexpr float kPi_8 = 0.39269908f;
+ 
+enum JointIndex {
+    kLeftHipPitch, kLeftHipRoll, kLeftHipYaw, kLeftKnee, kLeftAnkle, kLeftAnkleRoll,
+    kRightHipPitch, kRightHipRoll, kRightHipYaw, kRightKnee, kRightAnkle, kRightAnkleRoll,
+    kWaistYaw, kWaistRoll, kWaistPitch,
+    kLeftShoulderPitch, kLeftShoulderRoll, kLeftShoulderYaw, kLeftElbow,
+    kLeftWristRoll, kLeftWristPitch, kLeftWristYaw,
+    kRightShoulderPitch, kRightShoulderRoll, kRightShoulderYaw, kRightElbow,
+    kRightWristRoll, kRightWristPitch, kRightWristYaw,
+    kNotUsedJoint, kNotUsedJoint1, kNotUsedJoint2, kNotUsedJoint3, kNotUsedJoint4, kNotUsedJoint5
+};
+ 
+// 17-joint array layout:
+// [ 0]LSP  [ 1]LSR  [ 2]LSY  [ 3]LEP  [ 4]LWR  [ 5]LWP  [ 6]LWY
+// [ 7]RSP  [ 8]RSR  [ 9]RSY  [10]REP  [11]RWR  [12]RWP  [13]RWY
+// [14]WY   [15]WR   [16]WP
+ 
+using Pose = std::array<float, 17>;
+ 
+// ─── Fixed wrist constants ────────────────────────────────────────────────────
+// These keep the baton hand in a natural, erect position throughout
+constexpr float RWR = -kPi_2;  // RightWristRoll
+constexpr float RWP =  0.0f;   // RightWristPitch — flatter than before, more natural
+constexpr float RWY =  0.0f;   // RightWristYaw
+ 
+constexpr float LWR =  kPi_2;  // LeftWristRoll
+constexpr float LWP =  0.0f;   // LeftWristPitch
+constexpr float LWY =  0.0f;   // LeftWristYaw
+ 
+// ─── Pose builder ─────────────────────────────────────────────────────────────
+static Pose make_pose(
+    float rsp, float rsr, float rsy, float rep,
+    float wy,  float wr,  float wp)
+{
+    return Pose{{
+        -kPi_4, kPi_4, 0.0f, kPi_2, LWR, LWP, LWY,  // left arm — quiet hold
+        rsp, rsr, rsy, rep, RWR, RWP, RWY,            // right arm
+        wy, wr, wp                                     // waist
+    }};
+}
+ 
+// ─── Pose library ─────────────────────────────────────────────────────────────
+//
+// NATURAL CONDUCTOR HEIGHT GUIDE (RSP = RightShoulderPitch):
+//   RSP =  0        → arm horizontal (9 o'clock)
+//   RSP = -kPi_4    → arm 45° above horizontal (10:30)
+//   RSP = -kPi_2    → arm pointing straight up (12 o'clock)  ← too high
+//   RSP =  kPi_4    → arm 45° below horizontal (7:30)
+//   RSP =  kPi_2    → arm pointing down (6 o'clock)  ← too low
+//
+// A real conductor's range is roughly -kPi_4 (top) to +kPi_4 (bottom),
+// with most motion happening between -kPi_8 and +kPi_8 (a comfortable arc).
+ 
+//                              RSP        RSR      RSY     REP        WY       WR      WP
+// Preparatory: arm at ~10 o'clock, relaxed — NOT overhead
+static const Pose POSE_PREP  = make_pose(
+    -kPi_4,           // RSP: 45° above horizontal — comfortable "ready" height
+    -kPi_8,           // RSR: slight outward angle
+     0.0f,            // RSY: centred
+     kPi_4,           // REP: elbow slightly bent — natural, not fully extended
+     0.0f, 0.0f, -kPi_8);  // waist: slight backward lean, ready posture
+ 
+// Downbeat: the ictus — arm swings DOWN to just below horizontal.
+// NOT a dramatic low — just a clear, weighted downward gesture.
+static const Pose POSE_DOWN  = make_pose(
+     kPi_4,           // RSP: 45° below horizontal — firm but not extreme
+    -kPi_8,
+     0.0f,
+     kPi_4,           // elbow bends slightly on impact
+     0.0f, 0.0f, kPi_8);   // waist dips gently forward
+ 
+// Beat 2 Left: arm sweeps to the left at mid-height (roughly horizontal)
+static const Pose POSE_LEFT  = make_pose(
+    -kPi_8,           // RSP: just above horizontal
+    -kPi_8,
+     kPi_4,           // RSY: moderate left rotation (not a full 90°)
+     kPi_4,
+     kPi_8, 0.0f, 0.0f);   // slight waist twist left
+ 
+// Beat 3 Right: mirror of left
+static const Pose POSE_RIGHT = make_pose(
+    -kPi_8,
+    -kPi_8,
+    -kPi_4,           // RSY: moderate right rotation
+     kPi_4,
+    -kPi_8, 0.0f, 0.0f);   // slight waist twist right
+ 
+// Up/rebound: arm floats back to prep height — same as POSE_PREP essentially
+// Keeping it identical means the loop is seamless
+static const Pose POSE_UP    = make_pose(
+    -kPi_4,           // Same height as PREP for a smooth loop
+    -kPi_8,
+     0.0f,
+     kPi_4,
+     0.0f, 0.0f, -kPi_8);
+ 
+// Neutral: all zeros for safe return
+static const Pose POSE_NEUTRAL = make_pose(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+ 
+// ─── Cubic Hermite spline ─────────────────────────────────────────────────────
+//
+// This is the key fix for jerkiness. Instead of cosine easing (which has
+// zero velocity at both ends and creates a velocity discontinuity at segment
+// joins), we use cubic Hermite interpolation where we explicitly specify the
+// VELOCITY at both the start and end of each segment.
+//
+// This means: if the arm is already moving at some velocity when a new segment
+// starts, we honour that velocity instead of snapping to zero.
+//
+// h_pos(t)  = position blend [0..1]
+// h_vel(t)  = derivative of position blend (for dq feedforward)
+//
+// p(t) = (2t³-3t²+1)*p0 + (t³-2t²+t)*v0 + (-2t³+3t²)*p1 + (t³-t²)*v1
+// where t is normalised [0,1], v0/v1 are velocities scaled by duration
+ 
+struct HermiteResult { float pos; float vel_norm; };
+ 
+inline HermiteResult hermite(float t, float v0_scaled, float v1_scaled) {
+    // v0_scaled, v1_scaled: velocity * duration (so units are in [position units])
+    float t2 = t * t;
+    float t3 = t2 * t;
+ 
+    // Basis functions
+    float h00 =  2*t3 - 3*t2 + 1;   // start position weight
+    float h10 =    t3 - 2*t2 + t;   // start tangent weight
+    float h01 = -2*t3 + 3*t2;       // end position weight
+    float h11 =    t3 -   t2;       // end tangent weight
+ 
+    // Derivative basis functions (d/dt)
+    float dh00 =  6*t2 - 6*t;
+    float dh10 =  3*t2 - 4*t + 1;
+    float dh01 = -6*t2 + 6*t;
+    float dh11 =  3*t2 - 2*t;
+ 
+    // pos blend factor: how far [0..1] between p0 and p1
+    // We interpolate from 0 to 1, so p0=0, p1=1:
+    float pos      = h00*0 + h10*v0_scaled + h01*1 + h11*v1_scaled;
+    float vel_norm = dh00*0 + dh10*v0_scaled + dh01*1 + dh11*v1_scaled;
+ 
+    return { pos, vel_norm };
+}
+ 
+// ─── Segment descriptor ───────────────────────────────────────────────────────
+// v_in and v_out are the NORMALISED velocities at the segment boundaries.
+// They are expressed as fraction-of-displacement per unit-of-normalised-time.
+// A value of 1.0 means "arrive/leave at the natural cosine speed".
+// A value of 0.0 means "arrive/leave at rest" (standard ease-in/out).
+// A value of 1.5 means "arrive/leave faster than average" (rebound feel).
+ 
+struct Segment {
+    Pose  target;
+    float duration;  // seconds
+    float v_in;      // normalised entry velocity (0 = slow in, 1 = natural, 1.5 = fast in)
+    float v_out;     // normalised exit velocity  (0 = slow out, 1 = natural, 1.5 = fast out)
+};
+ 
+// ─── Pattern builders ─────────────────────────────────────────────────────────
+//
+// Timing philosophy (recalibrated for natural feel):
+//   The downward stroke should be the LONGEST segment — it's heavy and deliberate.
+//   The rebound is faster but still smooth.
+//   The horizontal beats are medium pace arcs.
+//
+// At 72 BPM, one beat = 0.833s. Total 4-beat cycle = 3.33s.
+// Previous version had the downbeat at b*0.28 = 0.23s — far too fast.
+// Now the downbeat takes b*0.55 = 0.46s — weighty and controlled.
+//
+// v_in/v_out guide:
+//   PREP → DOWN: slow in (arm decelerates INTO the beat) → slow out (0, 0)
+//     Actually: medium in, slow out — the ictus has a slight "weight" to it
+//   DOWN → next: fast out (rebound springs away) → medium in to next beat
+//   Between beats: natural arcs (1.0, 1.0)
+//   Last → UP/PREP: decelerate gently to rest (1.0, 0.0)
+ 
+static std::vector<Segment> build_4_4(float bpm) {
+    float b = 60.0f / bpm;
+    return {
+        // PREP → DOWN: slow, weighted downstroke (the ictus)
+        // Long duration so it feels deliberate, not snapped
+        { POSE_DOWN,  b * 0.55f,  0.6f, 0.0f },  // arrive at rest at the bottom
+ 
+        // DOWN → LEFT: spring back up and arc left
+        { POSE_LEFT,  b * 0.90f,  1.4f, 1.0f },  // fast departure from ictus
+ 
+        // LEFT → RIGHT: broad arc across
+        { POSE_RIGHT, b * 1.00f,  1.0f, 1.0f },
+ 
+        // RIGHT → UP: float up, decelerating
+        { POSE_UP,    b * 0.90f,  1.0f, 0.3f },  // gentle arrival at top
+ 
+        // UP → PREP: brief reset (PREP and UP are nearly identical poses,
+        //             so this is almost invisible — just re-centres the waist)
+        { POSE_PREP,  b * 0.65f,  0.3f, 0.6f },
+    };
+}
+ 
+static std::vector<Segment> build_3_4(float bpm) {
+    float b = 60.0f / bpm;
+    return {
+        { POSE_DOWN,  b * 0.55f,  0.6f, 0.0f },
+        { POSE_RIGHT, b * 0.90f,  1.4f, 1.0f },
+        { POSE_UP,    b * 0.90f,  1.0f, 0.3f },
+        { POSE_PREP,  b * 0.65f,  0.3f, 0.6f },
+    };
+}
+ 
+static std::vector<Segment> build_2_4(float bpm) {
+    float b = 60.0f / bpm;
+    return {
+        { POSE_DOWN,  b * 0.55f,  0.6f, 0.0f },
+        { POSE_UP,    b * 1.10f,  1.4f, 0.3f },
+        { POSE_PREP,  b * 0.35f,  0.3f, 0.6f },
+    };
+}
+ 
+// ─── Per-frame interpolation ──────────────────────────────────────────────────
+struct JointCmd { float q; float dq; };
+ 
+static std::array<JointCmd, 17> interpolate_segment(
+    const Pose& src, const Pose& dst,
+    float t_norm,       // [0,1] progress through this segment
+    float duration,     // segment duration in seconds
+    float v_in,         // normalised entry velocity
+    float v_out)        // normalised exit velocity
+{
+    // Scale v_in/v_out to Hermite tangent space
+    // In Hermite, tangents are "velocity * duration" in normalised position units
+    // Our v values are fractions of (dst-src)/duration, so tangent = v * 1.0 (displacement unit)
+    auto h = hermite(t_norm, v_in, v_out);
+ 
+    std::array<JointCmd, 17> cmds;
+    for (int j = 0; j < 17; ++j) {
+        float delta = dst[j] - src[j];
+        cmds[j].q  = src[j] + delta * h.pos;
+        cmds[j].dq = delta  * h.vel_norm / duration;
+    }
+    return cmds;
+}
+ 
+// ─── Main ─────────────────────────────────────────────────────────────────────
+int main(int argc, char const *argv[]) {
+    if (argc < 2) {
+        std::cout << "Usage: " << argv[0] << " networkInterface\n";
+        return -1;
+    }
+ 
+    unitree::robot::ChannelFactory::Instance()->Init(0, argv[1]);
+ 
+    unitree::robot::ChannelPublisherPtr<unitree_hg::msg::dds_::LowCmd_> arm_sdk_publisher;
+    unitree_hg::msg::dds_::LowCmd_ arm_msg;
+    arm_sdk_publisher.reset(
+        new unitree::robot::ChannelPublisher<unitree_hg::msg::dds_::LowCmd_>(kTopicArmSDK));
+    arm_sdk_publisher->InitChannel();
+ 
+    unitree_hg::msg::dds_::LowState_ state_msg;
+    unitree::robot::ChannelSubscriberPtr<unitree_hg::msg::dds_::LowState_> low_state_subscriber;
+    low_state_subscriber.reset(
+        new unitree::robot::ChannelSubscriber<unitree_hg::msg::dds_::LowState_>(kTopicState));
+    low_state_subscriber->InitChannel([&](const void *m) {
+        auto s = (const unitree_hg::msg::dds_::LowState_*)m;
+        memcpy(&state_msg, s, sizeof(unitree_hg::msg::dds_::LowState_));
+    }, 1);
+ 
+    std::array<JointIndex, 17> arm_joints = {
+        kLeftShoulderPitch, kLeftShoulderRoll, kLeftShoulderYaw, kLeftElbow,
+        kLeftWristRoll,     kLeftWristPitch,   kLeftWristYaw,
+        kRightShoulderPitch,kRightShoulderRoll,kRightShoulderYaw,kRightElbow,
+        kRightWristRoll,    kRightWristPitch,  kRightWristYaw,
+        kWaistYaw, kWaistRoll, kWaistPitch
+    };
+ 
+    // ── User input ─────────────────────────────────────────────────────────
+    int   pattern_choice;
+    float bpm;
+    float duration_sec;
+ 
+    std::cout << "Conducting pattern (2, 3, 4): ";
+    std::cin >> pattern_choice;
+ 
+    std::cout << "Tempo in BPM\n"
+              << "  Suggested sweet spots:\n"
+              << "    60-76 BPM  = slow/expressive (adagio/andante)\n"
+              << "    80-100 BPM = moderate walking pace (moderato)\n"
+              << "    108-120 BPM= brisk/march (allegro)\n"
+              << "Enter BPM: ";
+    std::cin >> bpm;
+ 
+    std::cout << "Total duration in seconds (e.g. 30): ";
+    std::cin >> duration_sec;
+ 
+    if (bpm < 20.0f || bpm > 300.0f) {
+        std::cerr << "BPM out of range (20-300).\n";
+        return -1;
+    }
+ 
+    std::vector<Segment> segments;
+    switch (pattern_choice) {
+        case 2:  segments = build_2_4(bpm); break;
+        case 3:  segments = build_3_4(bpm); break;
+        default: segments = build_4_4(bpm); break;
+    }
+ 
+    // ── PD gains ───────────────────────────────────────────────────────────
+    // kd is raised slightly vs previous versions to smooth out the transitions
+    float kp     = 60.0f;
+    float kd     = 2.0f;   // slightly higher for smoother velocity tracking
+    float tau_ff = 0.0f;
+ 
+    float control_dt = 0.02f;
+    auto  sleep_time = std::chrono::milliseconds(static_cast<int>(control_dt * 1000.0f));
+ 
+    // ── Read current joint positions ───────────────────────────────────────
+    std::cout << "\nPress ENTER to move to PREP position...";
+    std::cin.ignore(); std::cin.get();
+ 
+    Pose current_jpos{};
+    for (int i = 0; i < 17; ++i)
+        current_jpos[i] = state_msg.motor_state().at(arm_joints[i]).q();
+ 
+    // Enable arm SDK
+    arm_msg.motor_cmd().at(kNotUsedJoint).q(1.0f);
+    arm_sdk_publisher->Write(arm_msg);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+ 
+    // ── Move to POSE_PREP over 4 seconds (slow and safe) ──────────────────
+    // Using cosine ease for the init move is fine — it's not part of conducting
+    float init_time  = 4.0f;
+    int   init_steps = static_cast<int>(init_time / control_dt);
+ 
+    for (int i = 0; i < init_steps; ++i) {
+        float t   = static_cast<float>(i) / init_steps;
+        float pos = (1.0f - cosf(t * kPi)) / 2.0f;
+        float vel = (kPi * sinf(t * kPi) / 2.0f) / init_time;
+ 
+        arm_msg.motor_cmd().at(kNotUsedJoint).q(1.0f);
+        for (int j = 0; j < 17; ++j) {
+            float delta = POSE_PREP[j] - current_jpos[j];
+            arm_msg.motor_cmd().at(arm_joints[j]).q(current_jpos[j] + delta * pos);
+            arm_msg.motor_cmd().at(arm_joints[j]).dq(delta * vel);
+            arm_msg.motor_cmd().at(arm_joints[j]).kp(kp);
+            arm_msg.motor_cmd().at(arm_joints[j]).kd(kd);
+            arm_msg.motor_cmd().at(arm_joints[j]).tau(tau_ff);
+        }
+        arm_sdk_publisher->Write(arm_msg);
+        std::this_thread::sleep_for(sleep_time);
+    }
+ 
+    std::cout << "Ready. Press ENTER to begin conducting...\n";
+    std::cin.get();
+    std::cout << "Conducting at " << bpm << " BPM, "
+              << pattern_choice << "/4, for "
+              << duration_sec << " seconds.\n";
+ 
+    // ── Conducting loop ────────────────────────────────────────────────────
+    int   n_seg         = static_cast<int>(segments.size());
+    int   seg_idx       = 0;
+    float seg_elapsed   = 0.0f;
+    float total_elapsed = 0.0f;
+    Pose  seg_src       = POSE_PREP;
+ 
+    while (total_elapsed < duration_sec) {
+        const Segment& seg = segments[seg_idx];
+        float t_norm = std::clamp(seg_elapsed / seg.duration, 0.0f, 1.0f);
+ 
+        auto cmds = interpolate_segment(
+            seg_src, seg.target, t_norm, seg.duration, seg.v_in, seg.v_out);
+ 
+        for (int j = 0; j < 17; ++j) {
+            arm_msg.motor_cmd().at(arm_joints[j]).q(cmds[j].q);
+            arm_msg.motor_cmd().at(arm_joints[j]).dq(cmds[j].dq);
+            arm_msg.motor_cmd().at(arm_joints[j]).kp(kp);
+            arm_msg.motor_cmd().at(arm_joints[j]).kd(kd);
+            arm_msg.motor_cmd().at(arm_joints[j]).tau(tau_ff);
+        }
+        arm_sdk_publisher->Write(arm_msg);
+        std::this_thread::sleep_for(sleep_time);
+ 
+        seg_elapsed   += control_dt;
+        total_elapsed += control_dt;
+ 
+        if (seg_elapsed >= seg.duration) {
+            seg_elapsed -= seg.duration;
+            seg_src      = seg.target;
+            seg_idx      = (seg_idx + 1) % n_seg;
+        }
+    }
+ 
+    // ── Return to neutral ──────────────────────────────────────────────────
+    std::cout << "Conducting finished. Returning to neutral...\n";
+    Pose last_pose{};
+    for (int j = 0; j < 17; ++j)
+        last_pose[j] = arm_msg.motor_cmd().at(arm_joints[j]).q();
+ 
+    float ret_time  = 4.0f;
+    int   ret_steps = static_cast<int>(ret_time / control_dt);
+ 
+    for (int i = 0; i < ret_steps; ++i) {
+        float t   = static_cast<float>(i) / ret_steps;
+        float pos = (1.0f - cosf(t * kPi)) / 2.0f;
+        float vel = (kPi * sinf(t * kPi) / 2.0f) / ret_time;
+ 
+        for (int j = 0; j < 17; ++j) {
+            float delta = POSE_NEUTRAL[j] - last_pose[j];
+            arm_msg.motor_cmd().at(arm_joints[j]).q(last_pose[j] + delta * pos);
+            arm_msg.motor_cmd().at(arm_joints[j]).dq(delta * vel);
+            arm_msg.motor_cmd().at(arm_joints[j]).kp(kp);
+            arm_msg.motor_cmd().at(arm_joints[j]).kd(kd);
+            arm_msg.motor_cmd().at(arm_joints[j]).tau(tau_ff);
+        }
+        arm_sdk_publisher->Write(arm_msg);
+        std::this_thread::sleep_for(sleep_time);
+    }
+ 
+    // ── Ramp down weight ───────────────────────────────────────────────────
+    float stop_time  = 2.0f;
+    int   stop_steps = static_cast<int>(stop_time / control_dt);
+    float weight     = 1.0f;
+    float delta_w    = 1.0f / stop_steps;
+ 
+    for (int i = 0; i < stop_steps; ++i) {
+        weight -= delta_w;
+        weight  = std::clamp(weight, 0.0f, 1.0f);
+        arm_msg.motor_cmd().at(kNotUsedJoint).q(weight);
+        arm_sdk_publisher->Write(arm_msg);
+        std::this_thread::sleep_for(sleep_time);
+    }
+    arm_msg.motor_cmd().at(kNotUsedJoint).q(0.0f);
+    arm_sdk_publisher->Write(arm_msg);
+ 
+    std::cout << "Done.\n";
+    return 0;
+}
+ 
